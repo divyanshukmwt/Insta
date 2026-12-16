@@ -201,6 +201,82 @@
     a.remove();
   }
 
+  const isIOS =
+    /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+  async function fetchItemAsFile(item) {
+    const res = await fetch(getDownloadUrl(item));
+    if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
+    const blob = await res.blob();
+    const fallbackMime = item.mediaType === 'video' ? 'video/mp4' : 'image/jpeg';
+    const mimeType = blob.type && blob.type !== 'application/octet-stream' ? blob.type : fallbackMime;
+    return new File([blob], item.filename, { type: mimeType });
+  }
+
+  async function saveToGalleryOrDownload(items, btnEl) {
+    if (!isIOS || !navigator.share) {
+      items.forEach((item, idx) => {
+        setTimeout(() => triggerSingleDownload(item), idx * 450);
+      });
+      return;
+    }
+
+    const originalText = btnEl.textContent;
+
+    // If a file was already fetched and waiting for a fresh user tap on iOS
+    if (btnEl._pendingFiles) {
+      const files = btnEl._pendingFiles;
+      btnEl._pendingFiles = null;
+      try {
+        await navigator.share({ files });
+        btnEl.textContent = originalText;
+        return;
+      } catch (err) {
+        if (err.name === 'AbortError') {
+          btnEl.textContent = originalText;
+          return;
+        }
+      }
+    }
+
+    btnEl.disabled = true;
+    btnEl.textContent = items.length > 1 ? `Preparing ${items.length} items...` : 'Preparing...';
+
+    try {
+      const files = await Promise.all(items.map(fetchItemAsFile));
+      if (navigator.canShare && navigator.canShare({ files })) {
+        try {
+          await navigator.share({ files });
+          btnEl.textContent = originalText;
+          return;
+        } catch (err) {
+          if (err.name === 'AbortError') {
+            btnEl.textContent = originalText;
+            return;
+          }
+          if (err.name === 'NotAllowedError') {
+            // iOS user-gesture timer expired during download; cache files for immediate next tap
+            btnEl._pendingFiles = files;
+            btnEl.textContent = 'Tap to Save to Photos';
+            showStatus('Ready! Tap "Tap to Save to Photos" and choose Save Image / Save Video.', 'info');
+            return;
+          }
+        }
+      }
+      // Fallback to standard Files download if Web Share files not supported
+      items.forEach((item, idx) => {
+        setTimeout(() => triggerSingleDownload(item), idx * 450);
+      });
+      btnEl.textContent = originalText;
+    } catch (err) {
+      showStatus(err.message, 'error');
+      btnEl.textContent = originalText;
+    } finally {
+      btnEl.disabled = false;
+    }
+  }
+
   // Render Extraction Results
   function renderResults(result) {
     currentResult = result;
@@ -254,6 +330,8 @@
           ? `${item.width} × ${item.height} · Original ${item.mediaType.toUpperCase()}`
           : `Original ${item.mediaType.toUpperCase()} (Max Quality)`;
 
+      const btnLabel = isIOS ? 'Save to Photos' : 'Download';
+
       card.innerHTML = `
         <div class="media-thumb-wrap">
           <img class="media-thumb" src="${getProxyUrl(item.thumbnailUrl)}" alt="Slide ${item.index}" loading="lazy" />
@@ -263,16 +341,22 @@
         <div class="media-card-body">
           <p class="media-res">${resText}</p>
           <div class="media-card-actions">
-            <a class="btn btn-primary" href="${getDownloadUrl(item)}" download="${item.filename}">
-              Download
-            </a>
+            <button class="btn btn-primary card-download-btn" type="button">
+              ${btnLabel}
+            </button>
           </div>
         </div>
       `;
 
+      const cardBtn = card.querySelector('.card-download-btn');
+      cardBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        saveToGalleryOrDownload([item], cardBtn);
+      });
+
       // Clicking card selects it for "Only This One"
       card.addEventListener('click', (e) => {
-        if (e.target.closest('a')) return;
+        if (e.target.closest('button')) return;
         selectedIndex = item.index;
         selectedSlideNum.textContent = String(selectedIndex);
         renderMediaCards();
@@ -283,17 +367,19 @@
   }
 
   // Carousel Actions
+  if (isIOS) {
+    downloadAllFilesBtn.textContent = 'Save All to Photos';
+  }
+
   downloadOnlyThisBtn.addEventListener('click', () => {
     if (!currentResult) return;
     const item = currentResult.items.find((i) => i.index === selectedIndex) || currentResult.items[0];
-    if (item) triggerSingleDownload(item);
+    if (item) saveToGalleryOrDownload([item], downloadOnlyThisBtn);
   });
 
   downloadAllFilesBtn.addEventListener('click', () => {
     if (!currentResult?.items?.length) return;
-    currentResult.items.forEach((item, idx) => {
-      setTimeout(() => triggerSingleDownload(item), idx * 450);
-    });
+    saveToGalleryOrDownload(currentResult.items, downloadAllFilesBtn);
   });
 
   downloadAllZipBtn.addEventListener('click', async () => {
