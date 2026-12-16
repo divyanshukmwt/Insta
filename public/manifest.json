@@ -1,0 +1,28 @@
+{
+  "name": "InstaVault — HD Instagram Downloader",
+  "short_name": "InstaVault",
+  "description": "Download Instagram Reels, Posts, Carousels, Stories & HD Profile Pictures at maximum original quality.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0c0d10",
+  "theme_color": "#14161b",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "share_target": {
+    "action": "/",
+    "method": "GET",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url"
+    }
+  }
+}
