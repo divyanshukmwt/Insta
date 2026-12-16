@@ -196,4 +196,8 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createApp, isAllowedMediaUrl };
+const app = createApp();
+app.createApp = createApp;
+app.isAllowedMediaUrl = isAllowedMediaUrl;
+
+module.exports = app;
