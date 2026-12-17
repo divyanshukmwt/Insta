@@ -2,10 +2,15 @@ const { describe, it, after } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 
-const { parseInstagramInput } = require('../src/urlParser');
+const { parseInstagramInput, parseMediaInput } = require('../src/urlParser');
+const {
+  buildVideoQualityOptions,
+  buildMp3QualityOptions,
+} = require('../src/universalExtractor');
 const {
   shortcodeToMediaId,
   pickHighestResolution,
+  parseDashManifest,
   normalizeGraphqlMedia,
   normalizeApiV1Item,
 } = require('../src/instagramExtractor');
@@ -139,6 +144,53 @@ describe('instagramExtractor helpers', () => {
     assert.equal(normalized.items[0].url, 'https://cdninstagram.com/a_lg.jpg');
     assert.equal(normalized.items[1].url, 'https://cdninstagram.com/b_hd.mp4');
   });
+
+  it('parses DASH manifest and prefers 1080p DASH over 720p progressive', () => {
+    const manifest = `
+      <MPD>
+        <Period>
+          <AdaptationSet contentType="video">
+            <Representation id="1" bandwidth="1200000" codecs="vp09.00.31" mimeType="video/mp4" width="1280" height="720">
+              <BaseURL>https://cdninstagram.com/720p.mp4?a=1&amp;b=2</BaseURL>
+            </Representation>
+            <Representation id="2" bandwidth="3100000" codecs="vp09.00.40" mimeType="video/mp4" width="1920" height="1080">
+              <BaseURL>https://cdninstagram.com/1080p.mp4?a=1&amp;b=2</BaseURL>
+            </Representation>
+          </AdaptationSet>
+          <AdaptationSet contentType="audio">
+            <Representation id="3" bandwidth="64000" codecs="mp4a.40.5" mimeType="audio/mp4">
+              <BaseURL>https://cdninstagram.com/audio.mp4?a=1&amp;b=2</BaseURL>
+            </Representation>
+          </AdaptationSet>
+        </Period>
+      </MPD>
+    `;
+
+    const dash = parseDashManifest(manifest);
+    assert.equal(dash.video.url, 'https://cdninstagram.com/1080p.mp4?a=1&b=2');
+    assert.equal(dash.video.width, 1920);
+    assert.equal(dash.video.height, 1080);
+    assert.equal(dash.audio.url, 'https://cdninstagram.com/audio.mp4?a=1&b=2');
+
+    const normalized = normalizeApiV1Item(
+      {
+        code: 'REEL1080',
+        original_width: 1920,
+        original_height: 1080,
+        user: { username: 'marvleditss' },
+        video_versions: [{ type: 101, url: 'https://cdninstagram.com/prog_720p.mp4' }],
+        video_dash_manifest: manifest,
+      },
+      { type: 'reel', shortcode: 'REEL1080' }
+    );
+
+    assert.equal(normalized.items.length, 1);
+    assert.equal(normalized.items[0].width, 1920);
+    assert.equal(normalized.items[0].height, 1080);
+    assert.equal(normalized.items[0].url, 'https://cdninstagram.com/1080p.mp4?a=1&b=2');
+    assert.equal(normalized.items[0].audioUrl, 'https://cdninstagram.com/audio.mp4?a=1&b=2');
+    assert.equal(normalized.items[0].fallbackUrl, 'https://cdninstagram.com/prog_720p.mp4');
+  });
 });
 
 describe('Express server & PWA endpoints', () => {
@@ -172,18 +224,59 @@ describe('Express server & PWA endpoints', () => {
     assert.equal(isAllowedMediaUrl('file:///etc/passwd'), false);
   });
 
-  it('returns 400 for invalid URL on /api/extract', async () => {
+  it('returns 400 for invalid URL on /api/extract and /api/universal-download', async () => {
     const res = await fetch(`${baseUrl}/api/extract`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: 'https://not-instagram.com/abc' }),
+      body: JSON.stringify({ url: 'ftp://not-http.example/video' }),
     });
     assert.equal(res.status, 400);
     const body = await res.json();
     assert.equal(body.ok, false);
+
+    const dlRes = await fetch(`${baseUrl}/api/universal-download?url=http://127.0.0.1/secret`);
+    assert.equal(dlRes.status, 400);
   });
 
   after(() => {
     server.close();
+  });
+});
+
+describe('Universal URL parser & quality options', () => {
+  it('routes YouTube, TikTok, and X URLs to universal and Instagram URLs to instagram', () => {
+    const yt = parseMediaInput('https://youtu.be/aqz-KE-bpKQ');
+    assert.equal(yt.type, 'universal');
+    assert.equal(yt.platform, 'youtube');
+
+    const tt = parseMediaInput('https://www.tiktok.com/@user/video/123456');
+    assert.equal(tt.type, 'universal');
+    assert.equal(tt.platform, 'tiktok');
+
+    const ig = parseMediaInput('https://www.instagram.com/reel/DgzVfwUs7fu/');
+    assert.equal(ig.type, 'reel');
+    assert.equal(ig.platform, 'instagram');
+  });
+
+  it('builds deduplicated video and MP3 quality lists', () => {
+    const videoOpts = buildVideoQualityOptions(
+      [
+        { vcodec: 'avc1', acodec: 'none', height: 720, width: 1280, tbr: 1500 },
+        { vcodec: 'vp09', acodec: 'none', height: 1080, width: 1920, tbr: 3200 },
+        { vcodec: 'avc1', acodec: 'none', height: 1080, width: 1920, tbr: 2400 },
+        { vcodec: 'none', acodec: 'mp4a', tbr: 128 },
+      ],
+      60
+    );
+
+    assert.equal(videoOpts.length, 2);
+    assert.equal(videoOpts[0].quality, '1080');
+    assert.match(videoOpts[0].label, /1080p \(Full HD\)/);
+    assert.equal(videoOpts[1].quality, '720');
+
+    const mp3Opts = buildMp3QualityOptions(60);
+    assert.equal(mp3Opts[0].quality, '320');
+    assert.match(mp3Opts[0].label, /320 kbps \(Best\)/);
+    assert.equal(mp3Opts.some((o) => o.quality === '128'), true);
   });
 });

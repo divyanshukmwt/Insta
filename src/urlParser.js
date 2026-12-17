@@ -173,6 +173,61 @@ function parseInstagramInput(rawInput, modeHint = 'auto') {
   throw new Error('Unsupported Instagram URL. Supported: Posts, Reels, Stories, and Profiles.');
 }
 
+function detectPlatform(hostname) {
+  const host = hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+  if (host === 'instagram.com' || host === 'instagr.am') return 'instagram';
+  if (host === 'youtube.com' || host === 'youtu.be' || host === 'music.youtube.com') return 'youtube';
+  if (host === 'tiktok.com' || host === 'vm.tiktok.com' || host === 'vt.tiktok.com') return 'tiktok';
+  if (host === 'twitter.com' || host === 'x.com') return 'twitter';
+  if (host === 'facebook.com' || host === 'fb.watch' || host === 'fb.com') return 'facebook';
+  if (host === 'reddit.com' || host === 'redd.it') return 'reddit';
+  if (host === 'vimeo.com' || host === 'player.vimeo.com') return 'vimeo';
+  if (host === 'twitch.tv' || host === 'clips.twitch.tv') return 'twitch';
+  return 'web';
+}
+
+/**
+ * Parse any supported video/social URL (Instagram, YouTube, TikTok, X, Facebook, etc.)
+ * or Instagram @username into a structured extraction target.
+ * @param {string} rawInput
+ * @param {'auto'|'reel'|'post'|'profile'|'story'} [modeHint='auto']
+ */
+function parseMediaInput(rawInput, modeHint = 'auto') {
+  if (!rawInput || typeof rawInput !== 'string' || !rawInput.trim()) {
+    throw new Error('Please provide a video URL or Instagram @username.');
+  }
+
+  const trimmed = rawInput.trim();
+  if (!trimmed.includes('/') && !trimmed.includes('.')) {
+    return { ...parseInstagramInput(trimmed, modeHint), platform: 'instagram' };
+  }
+
+  let url;
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    url = new URL(withProto);
+  } catch {
+    throw new Error('Invalid URL format. Please paste a valid video link.');
+  }
+
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.hostname.includes('.')) {
+    throw new Error('Invalid URL format. Please paste a valid http/https video link.');
+  }
+
+  const platform = detectPlatform(url.hostname);
+  if (platform === 'instagram') {
+    return { ...parseInstagramInput(trimmed, modeHint), platform: 'instagram' };
+  }
+
+  return {
+    type: 'universal',
+    platform,
+    canonicalUrl: url.toString(),
+  };
+}
+
 module.exports = {
   parseInstagramInput,
+  parseMediaInput,
+  detectPlatform,
 };

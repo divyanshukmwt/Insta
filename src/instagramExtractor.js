@@ -131,6 +131,98 @@ function sanitizeFilenamePart(str) {
 }
 
 /**
+ * Parse an Instagram DASH MPD manifest and return the highest-resolution video
+ * representation and highest-bandwidth audio representation.
+ * @param {string} manifestXml
+ */
+function parseDashManifest(manifestXml) {
+  if (!manifestXml || typeof manifestXml !== 'string') return null;
+
+  const getAttr = (attrs, name) => {
+    const match = attrs.match(new RegExp(`\\b${name}="([^"]*)"`, 'i'));
+    return match ? match[1] : '';
+  };
+
+  let bestVideo = null;
+  let bestAudio = null;
+
+  const adaptationRegex = /<AdaptationSet\b([^>]*)>([\s\S]*?)<\/AdaptationSet>/gi;
+  for (const adaptMatch of manifestXml.matchAll(adaptationRegex)) {
+    const adaptAttrs = adaptMatch[1];
+    const adaptBody = adaptMatch[2];
+    const contentType = getAttr(adaptAttrs, 'contentType').toLowerCase();
+    const adaptMime = getAttr(adaptAttrs, 'mimeType').toLowerCase();
+
+    const repRegex = /<Representation\b([^>]*)>([\s\S]*?)<\/Representation>/gi;
+    for (const repMatch of adaptBody.matchAll(repRegex)) {
+      const repAttrs = repMatch[1];
+      const repBody = repMatch[2];
+      const baseUrlMatch = repBody.match(/<BaseURL[^>]*>([\s\S]*?)<\/BaseURL>/i);
+      if (!baseUrlMatch) continue;
+
+      const url = decodeHtmlEntities(baseUrlMatch[1].trim());
+      if (!url) continue;
+
+      const mime = (getAttr(repAttrs, 'mimeType') || adaptMime).toLowerCase();
+      const bandwidth = Number(getAttr(repAttrs, 'bandwidth') || 0);
+      const width = Number(getAttr(repAttrs, 'width') || 0);
+      const height = Number(getAttr(repAttrs, 'height') || 0);
+      const codecs = getAttr(repAttrs, 'codecs');
+
+      const isAudio = contentType === 'audio' || mime.startsWith('audio/');
+      const isVideo = contentType === 'video' || mime.startsWith('video/') || (width > 0 && height > 0);
+
+      if (isAudio && !isVideo) {
+        if (!bestAudio || bandwidth > bestAudio.bandwidth) {
+          bestAudio = { url, bandwidth, codecs };
+        }
+      } else if (isVideo) {
+        const pixels = width * height;
+        const bestPixels = bestVideo ? bestVideo.width * bestVideo.height : -1;
+        if (!bestVideo || pixels > bestPixels || (pixels === bestPixels && bandwidth > bestVideo.bandwidth)) {
+          bestVideo = { url, width, height, bandwidth, codecs };
+        }
+      }
+    }
+  }
+
+  if (!bestVideo) return null;
+  return { video: bestVideo, audio: bestAudio };
+}
+
+/**
+ * Choose the highest-resolution video stream between progressive `video_versions`
+ * and DASH `video_dash_manifest`. Returns `{ url, audioUrl, fallbackUrl, width, height }`.
+ */
+function selectBestVideoStream(bestProgressive, dashManifest, fallbackWidth, fallbackHeight) {
+  const dash = parseDashManifest(dashManifest);
+  const progWidth = bestProgressive?.width || 0;
+  const progHeight = bestProgressive?.height || 0;
+  const progPixels = progWidth * progHeight;
+
+  if (dash?.video?.url) {
+    const dashPixels = (dash.video.width || 0) * (dash.video.height || 0);
+    // Prefer DASH whenever it has higher resolution than progressive (or progressive lacks explicit dimensions)
+    if (!bestProgressive?.url || dashPixels > progPixels || (progPixels === 0 && dashPixels > 0)) {
+      return {
+        url: dash.video.url,
+        audioUrl: dash.audio?.url,
+        fallbackUrl: bestProgressive?.url,
+        width: dash.video.width || fallbackWidth || undefined,
+        height: dash.video.height || fallbackHeight || undefined,
+      };
+    }
+  }
+
+  if (!bestProgressive?.url) return null;
+  return {
+    url: bestProgressive.url,
+    width: progWidth || fallbackWidth || undefined,
+    height: progHeight || fallbackHeight || undefined,
+  };
+}
+
+/**
  * Normalize a GraphQL `xdt_shortcode_media` or `shortcode_media` object.
  */
 function normalizeGraphqlMedia(media, target) {
@@ -144,11 +236,25 @@ function normalizeGraphqlMedia(media, target) {
   const extractSingleNode = (node, index) => {
     const isVideo = Boolean(node.is_video || node.video_url);
     let bestUrl;
+    let audioUrl;
+    let fallbackUrl;
     let width = node.dimensions?.width;
     let height = node.dimensions?.height;
 
-    if (isVideo && node.video_url) {
-      bestUrl = node.video_url;
+    if (isVideo && (node.video_url || node.dash_info?.video_dash_manifest || node.video_dash_manifest)) {
+      const selected = selectBestVideoStream(
+        node.video_url ? { url: node.video_url, width, height } : null,
+        node.dash_info?.video_dash_manifest || node.video_dash_manifest,
+        width,
+        height
+      );
+      if (selected) {
+        bestUrl = selected.url;
+        audioUrl = selected.audioUrl;
+        fallbackUrl = selected.fallbackUrl;
+        width = selected.width || width;
+        height = selected.height || height;
+      }
     } else {
       const bestImg =
         pickHighestResolution(node.display_resources) ||
@@ -165,7 +271,7 @@ function normalizeGraphqlMedia(media, target) {
       bestUrl;
 
     const ext = isVideo ? 'mp4' : 'jpg';
-    return {
+    const item = {
       index,
       mediaType: isVideo ? 'video' : 'image',
       url: bestUrl,
@@ -174,6 +280,9 @@ function normalizeGraphqlMedia(media, target) {
       height,
       filename: `${sanitizeFilenamePart(username)}_${target.shortcode || 'media'}_${index}.${ext}`,
     };
+    if (audioUrl) item.audioUrl = audioUrl;
+    if (fallbackUrl) item.fallbackUrl = fallbackUrl;
+    return item;
   };
 
   const sidecarEdges = media.edge_sidecar_to_children?.edges;
@@ -210,16 +319,26 @@ function normalizeApiV1Item(raw, target, fallbackIndex = 1) {
   const username = user.username || target.username || 'instagram';
 
   const extractMediaPart = (part, idx) => {
-    const hasVideo = Array.isArray(part.video_versions) && part.video_versions.length > 0;
-    const bestVideo = hasVideo ? pickHighestResolution(part.video_versions) : null;
+    const hasVideo =
+      (Array.isArray(part.video_versions) && part.video_versions.length > 0) ||
+      Boolean(part.video_dash_manifest);
+    const bestProgressiveVideo = hasVideo ? pickHighestResolution(part.video_versions) : null;
+    const selectedVideo = hasVideo
+      ? selectBestVideoStream(
+          bestProgressiveVideo,
+          part.video_dash_manifest,
+          part.original_width,
+          part.original_height
+        )
+      : null;
     const bestImage = pickHighestResolution(part.image_versions2?.candidates);
 
-    const isVideo = Boolean(bestVideo?.url);
-    const chosen = isVideo ? bestVideo : bestImage;
+    const isVideo = Boolean(selectedVideo?.url);
+    const chosen = isVideo ? selectedVideo : bestImage;
     if (!chosen?.url) return null;
 
     const ext = isVideo ? 'mp4' : 'jpg';
-    return {
+    const item = {
       index: idx,
       mediaType: isVideo ? 'video' : 'image',
       url: chosen.url,
@@ -228,6 +347,9 @@ function normalizeApiV1Item(raw, target, fallbackIndex = 1) {
       height: chosen.height || part.original_height,
       filename: `${sanitizeFilenamePart(username)}_${raw.code || part.pk || 'media'}_${idx}.${ext}`,
     };
+    if (selectedVideo?.audioUrl) item.audioUrl = selectedVideo.audioUrl;
+    if (selectedVideo?.fallbackUrl) item.fallbackUrl = selectedVideo.fallbackUrl;
+    return item;
   };
 
   let items = [];
@@ -288,11 +410,11 @@ async function extractPostViaApiV1(target, sessionId) {
 }
 
 /**
- * Fetch anonymous CSRF + LSD tokens from Instagram homepage to avoid 403 on GraphQL.
+ * Fetch anonymous CSRF + LSD tokens from Instagram to authenticate GraphQL queries.
  */
-async function fetchWebTokens(sessionId) {
-  const res = await fetch('https://www.instagram.com/', {
-    headers: buildHeaders(sessionId, { Accept: 'text/html' }),
+async function fetchWebTokens(sessionId, pageUrl = 'https://www.instagram.com/') {
+  const res = await fetch(pageUrl, {
+    headers: buildHeaders(sessionId, { Accept: 'text/html,application/xhtml+xml' }),
   });
   const html = await res.text();
   const setCookies = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
@@ -306,29 +428,68 @@ async function fetchWebTokens(sessionId) {
 }
 
 /**
- * Strategy 2: Public GraphQL doc_id query for posts & reels.
+ * Strategy 2: Public GraphQL queries for posts & reels.
+ * Prefers PolarisLoggedOutDesktopWWWPostRootContentQuery (/api/graphql) which returns
+ * full desktop DASH manifests (up to 1080p VP9), falling back to legacy /graphql/query.
  */
 async function extractPostViaGraphql(target, sessionId) {
-  const { csrf, lsd, cookieHeader } = await fetchWebTokens(sessionId);
+  const { csrf, lsd, cookieHeader } = await fetchWebTokens(sessionId, target.canonicalUrl);
+  const mediaId = shortcodeToMediaId(target.shortcode);
+
+  const sharedHeaders = buildHeaders(sessionId, {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    Accept: '*/*',
+    Referer: target.canonicalUrl,
+    Origin: 'https://www.instagram.com',
+  });
+  if (csrf) sharedHeaders['X-CSRFToken'] = csrf;
+  if (lsd) sharedHeaders['X-FB-LSD'] = lsd;
+  if (cookieHeader) sharedHeaders.Cookie = cookieHeader;
+
+  // Modern desktop GraphQL query (returns 1080p VP9 DASH manifest when available)
+  try {
+    const modernBody = new URLSearchParams({
+      ...(lsd ? { lsd } : {}),
+      fb_api_caller_class: 'RelayModern',
+      fb_api_req_friendly_name: 'PolarisLoggedOutDesktopWWWPostRootContentQuery',
+      server_timestamps: 'true',
+      variables: JSON.stringify({ media_id: mediaId }),
+      doc_id: '27130156389949648',
+    });
+
+    const modernData = await fetchJsonSafe('https://www.instagram.com/api/graphql', {
+      method: 'POST',
+      headers: {
+        ...sharedHeaders,
+        'X-FB-Friendly-Name': 'PolarisLoggedOutDesktopWWWPostRootContentQuery',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Dest': 'empty',
+      },
+      body: modernBody.toString(),
+    });
+
+    const polarisInfo = modernData?.data?.xig_polaris_media?.if_not_gated_logged_out;
+    if (polarisInfo) {
+      const normalized = normalizeApiV1Item(polarisInfo, target);
+      if (normalized.items.length > 0) {
+        normalized.sourceStrategy = 'graphql_polaris';
+        return normalized;
+      }
+    }
+  } catch {
+    // Fall through to legacy GraphQL query
+  }
+
   const body = new URLSearchParams({
     variables: JSON.stringify({ shortcode: target.shortcode }),
     doc_id: '8845758582119845',
     ...(lsd ? { lsd } : {}),
   });
 
-  const headers = buildHeaders(sessionId, {
-    'Content-Type': 'application/x-www-form-urlencoded',
-    Accept: '*/*',
-    Referer: target.canonicalUrl,
-    Origin: 'https://www.instagram.com',
-  });
-  if (csrf) headers['X-CSRFToken'] = csrf;
-  if (lsd) headers['X-FB-LSD'] = lsd;
-  if (cookieHeader) headers.Cookie = cookieHeader;
-
   const data = await fetchJsonSafe('https://www.instagram.com/graphql/query', {
     method: 'POST',
-    headers,
+    headers: sharedHeaders,
     body: body.toString(),
   });
 
@@ -844,17 +1005,17 @@ async function extractInstagramMedia(target, options = {}) {
   }
 
   try {
-    const res = await extractPostViaSsrPage(target);
-    if (res.items.length > 0) return res;
-  } catch (err) {
-    errors.push(`SSR Page: ${err.message}`);
-  }
-
-  try {
     const res = await extractPostViaGraphql(target, sessionId);
     if (res.items.length > 0) return res;
   } catch (err) {
     errors.push(`GraphQL: ${err.message}`);
+  }
+
+  try {
+    const res = await extractPostViaSsrPage(target);
+    if (res.items.length > 0) return res;
+  } catch (err) {
+    errors.push(`SSR Page: ${err.message}`);
   }
 
   try {
@@ -885,6 +1046,7 @@ async function extractInstagramMedia(target, options = {}) {
 module.exports = {
   shortcodeToMediaId,
   pickHighestResolution,
+  parseDashManifest,
   normalizeGraphqlMedia,
   normalizeApiV1Item,
   extractInstagramMedia,

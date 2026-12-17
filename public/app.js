@@ -2,11 +2,19 @@
   const SESSION_KEY = 'instavault_sessionid';
 
   const TYPE_LABELS = {
-    reel: '🎬 Detected: Reel',
-    post: '🖼️ Detected: Post / Carousel',
-    profile: '👤 Detected: Profile Picture',
-    story: '⏱️ Detected: Story',
-    highlight: '✨ Detected: Highlight',
+    reel: '🎬 Detected: Instagram Reel',
+    post: '🖼️ Detected: Instagram Post',
+    profile: '👤 Detected: Instagram Profile',
+    story: '⏱️ Detected: Instagram Story',
+    highlight: '✨ Detected: Instagram Highlight',
+    youtube: '▶️ Detected: YouTube (Video & MP3)',
+    tiktok: '🎵 Detected: TikTok Video',
+    twitter: '𝕏 Detected: X / Twitter Video',
+    facebook: '📘 Detected: Facebook Video',
+    reddit: '🤖 Detected: Reddit Video',
+    vimeo: '🎞️ Detected: Vimeo Video',
+    twitch: '🎮 Detected: Twitch Clip',
+    web: '🌐 Detected: Video Link',
   };
 
   // DOM Elements
@@ -55,7 +63,17 @@
     try {
       const u = new URL(/^https?:\/\//i.test(val) ? val : `https://${val}`);
       const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
-      if (host !== 'instagram.com' && host !== 'instagr.am') return null;
+      if (!host.includes('.')) return null;
+
+      if (host === 'youtube.com' || host === 'youtu.be' || host === 'music.youtube.com') return 'youtube';
+      if (host === 'tiktok.com' || host === 'vm.tiktok.com' || host === 'vt.tiktok.com') return 'tiktok';
+      if (host === 'twitter.com' || host === 'x.com') return 'twitter';
+      if (host === 'facebook.com' || host === 'fb.watch' || host === 'fb.com') return 'facebook';
+      if (host === 'reddit.com' || host === 'redd.it') return 'reddit';
+      if (host === 'vimeo.com' || host === 'player.vimeo.com') return 'vimeo';
+      if (host === 'twitch.tv' || host === 'clips.twitch.tv') return 'twitch';
+
+      if (host !== 'instagram.com' && host !== 'instagr.am') return 'web';
       const segs = u.pathname.split('/').filter(Boolean);
       if (!segs.length) return null;
       const first = segs[0].toLowerCase();
@@ -185,6 +203,8 @@
       url: item.url,
       filename: item.filename,
     });
+    if (item.audioUrl) params.set('audioUrl', item.audioUrl);
+    if (item.fallbackUrl) params.set('fallbackUrl', item.fallbackUrl);
     return `/api/download?${params.toString()}`;
   }
 
@@ -314,6 +334,55 @@
     renderMediaCards();
   }
 
+  async function downloadUniversalItem(item, mode, quality, btnEl) {
+    const originalText = btnEl.textContent;
+    btnEl.disabled = true;
+    btnEl.textContent = mode === 'mp3' ? 'Converting to MP3...' : 'Preparing Full HD MP4...';
+    hideStatus();
+
+    try {
+      const filename = mode === 'mp3' ? (item.mp3Filename || 'audio.mp3') : (item.filename || 'video.mp4');
+      const params = new URLSearchParams({
+        url: item.sourceUrl || item.url,
+        mode,
+        quality,
+        filename,
+      });
+
+      const res = await fetch(`/api/universal-download?${params.toString()}`);
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Download failed (HTTP ${res.status})`);
+      }
+
+      const blob = await res.blob();
+      if (isIOS && navigator.share) {
+        const mimeType = mode === 'mp3' ? 'audio/mpeg' : 'video/mp4';
+        const file = new File([blob], filename, { type: mimeType });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file] });
+          return;
+        }
+      }
+
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+      if (err.name !== 'AbortError') {
+        showStatus(err.message || 'Failed to download media.', 'error');
+      }
+    } finally {
+      btnEl.disabled = false;
+      btnEl.textContent = originalText;
+    }
+  }
+
   function renderMediaCards() {
     mediaGrid.innerHTML = '';
     if (!currentResult?.items?.length) return;
@@ -325,38 +394,94 @@
         card.classList.add('selected');
       }
 
+      const isLandscape = Boolean(item.isUniversal && (!item.height || (item.width && item.width >= item.height)));
       const resText =
         item.width && item.height
-          ? `${item.width} × ${item.height} · Original ${item.mediaType.toUpperCase()}`
+          ? `${item.width} × ${item.height} · Max Original ${item.mediaType.toUpperCase()}`
           : `Original ${item.mediaType.toUpperCase()} (Max Quality)`;
 
-      const btnLabel = isIOS ? 'Save to Photos' : 'Download';
+      const defaultBtnLabel = item.isUniversal
+        ? 'Download Video (MP4)'
+        : isIOS
+          ? 'Save to Photos'
+          : 'Download';
+
+      const formatControlsHtml = item.isUniversal
+        ? `
+          <div class="format-controls">
+            <div class="format-tabs" role="tablist">
+              <button type="button" class="format-tab active" data-mode="video">🎬 Video (MP4)</button>
+              <button type="button" class="format-tab" data-mode="mp3">🎵 Only MP3</button>
+            </div>
+            <select class="quality-select" aria-label="Select quality"></select>
+          </div>
+        `
+        : '';
 
       card.innerHTML = `
-        <div class="media-thumb-wrap">
+        <div class="media-thumb-wrap ${isLandscape ? 'landscape' : ''}">
           <img class="media-thumb" src="${getProxyUrl(item.thumbnailUrl)}" alt="Slide ${item.index}" loading="lazy" />
           <span class="badge-top-left">${item.index} / ${currentResult.items.length}</span>
-          <span class="badge-top-right">${item.mediaType === 'video' ? 'VIDEO' : 'PHOTO'}</span>
+          <span class="badge-top-right">${item.isUniversal ? (currentResult.platform || 'VIDEO').toUpperCase() : item.mediaType === 'video' ? 'VIDEO' : 'PHOTO'}</span>
         </div>
         <div class="media-card-body">
           <p class="media-res">${resText}</p>
+          ${formatControlsHtml}
           <div class="media-card-actions">
             <button class="btn btn-primary card-download-btn" type="button">
-              ${btnLabel}
+              ${defaultBtnLabel}
             </button>
           </div>
         </div>
       `;
 
       const cardBtn = card.querySelector('.card-download-btn');
-      cardBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        saveToGalleryOrDownload([item], cardBtn);
-      });
+
+      if (item.isUniversal) {
+        let selectedMode = 'video';
+        const tabs = card.querySelectorAll('.format-tab');
+        const qualitySelect = card.querySelector('.quality-select');
+
+        const populateQualities = (mode) => {
+          const list = mode === 'mp3' ? (item.audioQualities || []) : (item.videoQualities || []);
+          qualitySelect.innerHTML = list
+            .map((q) => `<option value="${q.quality}">${q.label}</option>`)
+            .join('');
+          // Default to 1080p Full HD if available for video, or 320 kbps for MP3
+          if (mode === 'video') {
+            const has1080 = list.some((q) => q.quality === '1080');
+            if (has1080) qualitySelect.value = '1080';
+          }
+          cardBtn.textContent = mode === 'mp3' ? 'Download MP3 Audio' : 'Download Video (MP4)';
+        };
+
+        populateQualities('video');
+
+        tabs.forEach((tab) => {
+          tab.addEventListener('click', (e) => {
+            e.stopPropagation();
+            selectedMode = tab.dataset.mode;
+            tabs.forEach((t) => t.classList.toggle('active', t === tab));
+            populateQualities(selectedMode);
+          });
+        });
+
+        qualitySelect.addEventListener('click', (e) => e.stopPropagation());
+
+        cardBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          downloadUniversalItem(item, selectedMode, qualitySelect.value, cardBtn);
+        });
+      } else {
+        cardBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          saveToGalleryOrDownload([item], cardBtn);
+        });
+      }
 
       // Clicking card selects it for "Only This One"
       card.addEventListener('click', (e) => {
-        if (e.target.closest('button')) return;
+        if (e.target.closest('button') || e.target.closest('select')) return;
         selectedIndex = item.index;
         selectedSlideNum.textContent = String(selectedIndex);
         renderMediaCards();
@@ -394,7 +519,12 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          items: currentResult.items.map((i) => ({ url: i.url, filename: i.filename })),
+          items: currentResult.items.map((i) => ({
+            url: i.url,
+            filename: i.filename,
+            ...(i.audioUrl ? { audioUrl: i.audioUrl } : {}),
+            ...(i.fallbackUrl ? { fallbackUrl: i.fallbackUrl } : {}),
+          })),
           zipName,
         }),
       });
